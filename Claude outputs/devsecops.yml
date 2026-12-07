@@ -4,6 +4,10 @@
 #   * push               -> REPORT-ONLY: scan failures are shown but do not block deploy.
 #                           (This sample app is vulnerable on purpose, so the gates always find issues.)
 #   * workflow_dispatch  -> choose "enforce_security_gates: true" to make any finding block deploy.
+#   * pull_request       -> lint, test, build and scans run; deploy never runs.
+#
+# All three scanners publish SARIF to Security > Code scanning (needs a public repo,
+# or GitHub Code Security on a private repo).
 #
 # Required repository secrets (Settings > Secrets and variables > Actions):
 #   SNYK_TOKEN        - required, from https://app.snyk.io/account
@@ -14,6 +18,8 @@ name: DevSecOps CI/CD
 on:
   push:
     branches: [Dev, QA, main]
+  pull_request:
+    branches: [Dev, QA, main]
   workflow_dispatch:
     inputs:
       enforce_security_gates:
@@ -21,6 +27,8 @@ on:
         type: boolean
         default: false
 
+# Least privilege: every job gets read-only access by default.
+# Only the three scan jobs add security-events: write (and actions: read, needed by upload-sarif on private repos).
 permissions:
   contents: read
 
@@ -105,30 +113,88 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------- Job 4 (security gate)
+  # Full-history secrets scanning
   secrets-scan:
     name: "4. Secrets scan (Gitleaks)"
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
     continue-on-error: ${{ !(github.event_name == 'workflow_dispatch' && inputs.enforce_security_gates) }}
+
     steps:
       - name: Checkout code (full history)
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Run Gitleaks
-        uses: gitleaks/gitleaks-action@v3
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+      - name: Verify Git history
+        run: |
+          echo "Current branch: $(git branch --show-current)"
+          echo "Total commits: $(git rev-list --all --count)"
+          echo "Available branches:"
+          git branch -a
+
+      # Image pinned to a fixed version (not :latest) so the gate can't change underneath you.
+      # --redact keeps real secret values out of the logs, the report and the Security tab.
+      - name: Run Gitleaks full-history scan
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo" \
+            -w /repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git \
+            --redact \
+            --verbose \
+            --log-opts="--all" \
+            --report-format sarif \
+            --report-path /repo/gitleaks.sarif
+
+      - name: Summarize Gitleaks findings
+        if: always()
+        run: |
+          if [ -f gitleaks.sarif ]; then
+            echo "Gitleaks findings: $(jq '[.runs[].results[]] | length' gitleaks.sarif)"
+          else
+            echo "No Gitleaks report was generated."
+          fi
+
+      - name: Upload Gitleaks report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gitleaks-report
+          path: gitleaks.sarif
+          if-no-files-found: warn
+
+      # Publish findings to GitHub Code Scanning
+      - name: Publish Gitleaks SARIF
+        if: >-
+          always() &&
+          hashFiles('gitleaks.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
 
   # ---------------------------------------------------------------- Job 5 (security gate)
   dependency-scan:
     name: "5. Dependency scan (Snyk)"
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
     continue-on-error: ${{ !(github.event_name == 'workflow_dispatch' && inputs.enforce_security_gates) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -139,13 +205,16 @@ jobs:
       - name: Install dependencies (Snyk reads node_modules and the lockfile)
         run: npm ci
 
+      # Report-only runs list every issue (low and up); enforced runs block only on high and critical.
       - name: Run Snyk
-        uses: snyk/actions/node@v1
+        uses: snyk/actions/node@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0 (pinned to a commit SHA)
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         with:
           command: test
-          args: --severity-threshold=low --sarif-file-output=snyk.sarif
+          args: >-
+            --severity-threshold=${{ (github.event_name == 'workflow_dispatch' && inputs.enforce_security_gates) && 'high' || 'low' }}
+            --sarif-file-output=snyk.sarif
 
       - name: Upload Snyk report
         if: always()
@@ -154,50 +223,98 @@ jobs:
           name: snyk-report
           path: snyk.sarif
           if-no-files-found: ignore
+      # Upload SNYK findings to GitHub Code Scanning
+      - name: Publish Snyk SARIF
+        if: >-
+          always() &&
+          hashFiles('snyk.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: snyk.sarif
+          category: snyk
 
   # ---------------------------------------------------------------- Job 6 (security gate)
+  # SAST - Semgrep
   sast-scan:
     name: "6. SAST (Semgrep)"
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
     continue-on-error: ${{ !(github.event_name == 'workflow_dispatch' && inputs.enforce_security_gates) }}
+
     container:
-      image: semgrep/semgrep
+      # Pinned to a fixed version (not latest) so the gate can't change underneath you.
+      image: semgrep/semgrep:1.188.0
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
+      # Run SAST and generate both reports
       - name: Run Semgrep
-        run: >-
-          semgrep scan
-          --config p/default
-          --config p/javascript
-          --config p/nodejsscan
-          --metrics=off
-          --error
-          --sarif --output semgrep.sarif
-          --text-output semgrep.txt
+        run: |
+          semgrep scan \
+            --config p/default \
+            --config p/javascript \
+            --config p/nodejsscan \
+            --metrics=off \
+            --error \
+            --sarif \
+            --output semgrep.sarif \
+            --text-output semgrep.txt
 
-      - name: Show findings
+      # Explicitly print all text findings
+      - name: Print Semgrep findings
         if: always()
-        run: cat semgrep.txt || true
+        run: |
+          echo "======================================"
+          echo "       SEMGREP SECURITY FINDINGS"
+          echo "======================================"
 
+          if [ -s semgrep.txt ]; then
+            cat semgrep.txt
+          else
+            echo "No text report found or report is empty."
+            ls -lah
+          fi
+
+      # Upload SARIF as downloadable artifact
       - name: Upload Semgrep report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: semgrep-report
           path: semgrep.sarif
-          if-no-files-found: ignore
+          if-no-files-found: warn
+
+      # Publish findings to GitHub Code Scanning
+      - name: Publish Semgrep SARIF
+        if: >-
+          always() &&
+          hashFiles('semgrep.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
 
   # ---------------------------------------------------------------- Job 7
   deploy:
     name: "7. Deploy"
     runs-on: ubuntu-latest
     needs: [build, secrets-scan, dependency-scan, sast-scan]
-    # Runs when the build succeeded and either
+    # Never runs for pull requests. Otherwise runs when the build succeeded and either
     #   - gates are report-only (push), or
     #   - gates are enforced and all three scans passed.
     if: >-
+      github.event_name != 'pull_request' &&
       !cancelled() &&
       needs.build.result == 'success' &&
       (

@@ -1,5 +1,8 @@
 // UI logic for the sample app.
 //comment for commit 2
+//
+//
+
 
 import { login, searchUsers, pay } from './api.js';
 

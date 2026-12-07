@@ -1,0 +1,222 @@
+# DevSecOps pipeline: lint -> test -> build, three security gates, then deploy.
+#
+# Security gate mode
+#   * push               -> REPORT-ONLY: scan failures are shown but do not block deploy.
+#                           (This sample app is vulnerable on purpose, so the gates always find issues.)
+#   * workflow_dispatch  -> choose "enforce_security_gates: true" to make any finding block deploy.
+#
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   SNYK_TOKEN        - required, from https://app.snyk.io/account
+#   GITLEAKS_LICENSE  - only if the repo belongs to a GitHub organization (free key at gitleaks.io)
+
+name: DevSecOps CI/CD
+
+on:
+  push:
+    branches: [Dev, QA, main]
+  workflow_dispatch:
+    inputs:
+      enforce_security_gates:
+        description: "Block deploy when any security scan finds an issue"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devsecops-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22"
+  # true only when a person starts the run by hand and ticks "enforce_security_gates"
+  ENFORCE_GATES: ${{ github.event_name == 'workflow_dispatch' && inputs.enforce_security_gates }}
+
+jobs:
+  # ---------------------------------------------------------------- Job 1
+  lint:
+    name: "1. Lint"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run lint script
+        run: bash scripts/lint.sh
+
+  # ---------------------------------------------------------------- Job 2
+  test:
+    name: "2. Test"
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run test script
+        run: bash scripts/test.sh
+
+  # ---------------------------------------------------------------- Job 3
+  build:
+    name: "3. Build"
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run build script
+        run: bash scripts/build.sh
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-build
+          path: build/
+          retention-days: 7
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- Job 4 (security gate)
+  secrets-scan:
+    name: "4. Secrets scan (Gitleaks)"
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ !(github.event_name == 'workflow_dispatch' && inputs.enforce_security_gates) }}
+    steps:
+      - name: Checkout code (full history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+
+  # ---------------------------------------------------------------- Job 5 (security gate)
+  dependency-scan:
+    name: "5. Dependency scan (Snyk)"
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ !(github.event_name == 'workflow_dispatch' && inputs.enforce_security_gates) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies (Snyk reads node_modules and the lockfile)
+        run: npm ci
+
+      - name: Run Snyk
+        uses: snyk/actions/node@v1
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          command: test
+          args: --severity-threshold=low --sarif-file-output=snyk.sarif
+
+      - name: Upload Snyk report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: snyk-report
+          path: snyk.sarif
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- Job 6 (security gate)
+  sast-scan:
+    name: "6. SAST (Semgrep)"
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ !(github.event_name == 'workflow_dispatch' && inputs.enforce_security_gates) }}
+    container:
+      image: semgrep/semgrep
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Run Semgrep
+        run: >-
+          semgrep scan
+          --config p/default
+          --config p/javascript
+          --config p/nodejsscan
+          --metrics=off
+          --error
+          --sarif --output semgrep.sarif
+          --text-output semgrep.txt
+
+      - name: Show findings
+        if: always()
+        run: cat semgrep.txt || true
+
+      - name: Upload Semgrep report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: semgrep-report
+          path: semgrep.sarif
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- Job 7
+  deploy:
+    name: "7. Deploy"
+    runs-on: ubuntu-latest
+    needs: [build, secrets-scan, dependency-scan, sast-scan]
+    # Runs when the build succeeded and either
+    #   - gates are report-only (push), or
+    #   - gates are enforced and all three scans passed.
+    if: >-
+      !cancelled() &&
+      needs.build.result == 'success' &&
+      (
+        !(github.event_name == 'workflow_dispatch' && inputs.enforce_security_gates) ||
+        (needs.secrets-scan.result == 'success' &&
+         needs.dependency-scan.result == 'success' &&
+         needs.sast-scan.result == 'success')
+      )
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: app-build
+          path: build
+
+      - name: Show artifact contents
+        run: ls -R build | head -50
+
+      - name: Deploy
+        run: |
+          echo "Security gates enforced: ${{ env.ENFORCE_GATES }}"
+          echo "Deploying"
