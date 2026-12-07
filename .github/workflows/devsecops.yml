@@ -158,6 +158,17 @@ jobs:
           name: snyk-report
           path: snyk.sarif
           if-no-files-found: ignore
+      # Upload SNYK findings to GitHub Code Scanning
+      - name: Publish Snyk SARIF
+        if: >-
+          always() &&
+          hashFiles('snyk.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: snyk.sarif
+          category: snyk
 
   # ---------------------------------------------------------------- Job 6 (security gate)
   sast-scan:
