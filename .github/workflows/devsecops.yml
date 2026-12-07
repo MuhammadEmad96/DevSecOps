@@ -192,6 +192,17 @@ jobs:
           name: semgrep-report
           path: semgrep.sarif
           if-no-files-found: ignore
+       # Upload Semgrep findings to GitHub Code Scanning
+      - name: Publish Semgrep SARIF
+        if: >-
+          always() &&
+          hashFiles('semgrep.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
 
   # ---------------------------------------------------------------- Job 7
   deploy:
