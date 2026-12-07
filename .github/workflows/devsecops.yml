@@ -26,6 +26,7 @@ on:
 
 permissions:
   contents: read
+  security-events: write
 
 concurrency:
   group: devsecops-${{ github.ref }}
@@ -145,7 +146,7 @@ jobs:
       - name: Run Snyk
         uses: snyk/actions/node@v1
         env:
-          SNYK_TOKEN: snyk_uat.1fcad39e.eyJlIjoxNzk4NzE4MTAwLCJoIjoic255ay5pbyIsImoiOiJBYUpRVzdHX2RNN3NTeU1DM214b1hBIiwicyI6IllxY3F6TjlBVHZtM1hZXzZwWGVPVmciLCJ0aWQiOiJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIn0.hWkU4zVvRZHGruMhP_ewv6TT260hDIKXX-FkKyEVaFrLYVOz-p8exryzALSMzptXgoQCqnu43SqL1-1uHwN6Ag
+          SNYK_TOKEN: ${{ secrets.SNYK_Token }}
         with:
           command: test
           args: --severity-threshold=low --sarif-file-output=snyk.sarif
