@@ -1,0 +1,5 @@
+# Paths Semgrep should skip
+node_modules/
+build/
+frontend/dist/
+backend/tests/

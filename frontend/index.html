@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VulnShop – DevSecOps sample (intentionally insecure)</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>VulnShop</h1>
+      <p class="warning">Intentionally vulnerable demo app. Do not deploy.</p>
+    </header>
+
+    <main>
+      <section class="card">
+        <h2>Login</h2>
+        <form id="login-form">
+          <input id="username" placeholder="Username" autocomplete="username" />
+          <input id="password" type="password" placeholder="Password" autocomplete="current-password" />
+          <button type="submit">Sign in</button>
+        </form>
+        <div id="login-result"></div>
+      </section>
+
+      <section class="card">
+        <h2>Find users</h2>
+        <form id="search-form">
+          <input id="search" placeholder="Search by username" />
+          <button type="submit">Search</button>
+        </form>
+        <div id="search-title"></div>
+        <ul id="search-results"></ul>
+      </section>
+
+      <section class="card">
+        <h2>Checkout</h2>
+        <button id="pay">Pay $9.99</button>
+        <div id="pay-result"></div>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
