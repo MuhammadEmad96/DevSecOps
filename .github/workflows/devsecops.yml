@@ -14,12 +14,15 @@ name: DevSecOps CI/CD
 on:
   push:
     branches: [Dev, QA, main]
+  pull_request: 
+    branches: [Dev, QA, main]
   workflow_dispatch:
     inputs:
       enforce_security_gates:
         description: "Block deploy when any security scan finds an issue"
         type: boolean
         default: false
+  
 
 permissions:
   contents: read
@@ -142,7 +145,7 @@ jobs:
       - name: Run Snyk
         uses: snyk/actions/node@v1
         env:
-          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+          SNYK_TOKEN: snyk_uat.1fcad39e.eyJlIjoxNzk4NzE4MTAwLCJoIjoic255ay5pbyIsImoiOiJBYUpRVzdHX2RNN3NTeU1DM214b1hBIiwicyI6IllxY3F6TjlBVHZtM1hZXzZwWGVPVmciLCJ0aWQiOiJBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIn0.hWkU4zVvRZHGruMhP_ewv6TT260hDIKXX-FkKyEVaFrLYVOz-p8exryzALSMzptXgoQCqnu43SqL1-1uHwN6Ag
         with:
           command: test
           args: --severity-threshold=low --sarif-file-output=snyk.sarif
