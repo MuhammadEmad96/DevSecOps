@@ -118,6 +118,14 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      # To make git leak find the secrets in the full history, we need to run gitleaks in a docker container with the full git history. The gitleaks-action only scans the current commit, so we run gitleaks directly in a container.
+      - name: Full Git History Secret Scan
+        continue-on-error: true
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo" \
+            ghcr.io/gitleaks/gitleaks:latest \
+            git --redact --verbose --log-opts="--all" /repo
 
       - name: Run Gitleaks
         uses: gitleaks/gitleaks-action@v3
