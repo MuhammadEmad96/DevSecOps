@@ -109,29 +109,56 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------- Job 4 (security gate)
+    # Job 4: Full-history secrets scanning
   secrets-scan:
     name: "4. Secrets scan (Gitleaks)"
     runs-on: ubuntu-latest
+
     continue-on-error: ${{ !(github.event_name == 'workflow_dispatch' && inputs.enforce_security_gates) }}
+
     steps:
       - name: Checkout code (full history)
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      # To make git leak find the secrets in the full history, we need to run gitleaks in a docker container with the full git history. The gitleaks-action only scans the current commit, so we run gitleaks directly in a container.
-      - name: Full Git History Secret Scan
-        continue-on-error: true
+
+      - name: Verify Git history
+        run: |
+          echo "Current branch: $(git branch --show-current)"
+          echo "Total commits: $(git rev-list --all --count)"
+          echo "Available branches:"
+          git branch -a
+
+      - name: Run Gitleaks full-history scan
         run: |
           docker run --rm \
             -v "$PWD:/repo" \
+            -w /repo \
             ghcr.io/gitleaks/gitleaks:latest \
-            git --redact --verbose --log-opts="--all" /repo
+            git \
+            --redact \
+            --verbose \
+            --log-opts="--all" \
+            --report-format json \
+            --report-path /repo/gitleaks-report.json
 
-      - name: Run Gitleaks
-        uses: gitleaks/gitleaks-action@v3
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+      - name: Display Gitleaks report
+        if: always()
+        run: |
+          if [ -f gitleaks-report.json ]; then
+            echo "Gitleaks historical scan report:"
+            cat gitleaks-report.json
+          else
+            echo "No Gitleaks report was generated."
+          fi
+
+      - name: Upload Gitleaks report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gitleaks-history-report
+          path: gitleaks-report.json
+          if-no-files-found: warn
 
   # ---------------------------------------------------------------- Job 5 (security gate)
   dependency-scan:
@@ -179,39 +206,58 @@ jobs:
           category: snyk
 
   # ---------------------------------------------------------------- Job 6 (security gate)
+ # Job 6: SAST - Semgrep
   sast-scan:
     name: "6. SAST (Semgrep)"
     runs-on: ubuntu-latest
+
     continue-on-error: ${{ !(github.event_name == 'workflow_dispatch' && inputs.enforce_security_gates) }}
+
     container:
       image: semgrep/semgrep
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # Run SAST and generate both reports
       - name: Run Semgrep
-        run: >-
-          semgrep scan
-          --config p/default
-          --config p/javascript
-          --config p/nodejsscan
-          --metrics=off
-          --error
-          --sarif --output semgrep.sarif
-          --text-output semgrep.txt
+        run: |
+          semgrep scan \
+            --config p/default \
+            --config p/javascript \
+            --config p/nodejsscan \
+            --metrics=off \
+            --error \
+            --sarif \
+            --output semgrep.sarif \
+            --text-output semgrep.txt
 
-      - name: Show findings
+      # Explicitly print all text findings
+      - name: Print Semgrep findings
         if: always()
-        run: cat semgrep.txt || true
+        run: |
+          echo "======================================"
+          echo "       SEMGREP SECURITY FINDINGS"
+          echo "======================================"
 
+          if [ -s semgrep.txt ]; then
+            cat semgrep.txt
+          else
+            echo "No text report found or report is empty."
+            ls -lah
+          fi
+
+      # Upload SARIF as downloadable artifact
       - name: Upload Semgrep report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: semgrep-report
           path: semgrep.sarif
-          if-no-files-found: ignore
-       # Upload Semgrep findings to GitHub Code Scanning
+          if-no-files-found: warn
+
+      # Publish findings to GitHub Code Scanning
       - name: Publish Semgrep SARIF
         if: >-
           always() &&
